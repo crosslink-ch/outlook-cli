@@ -71,3 +71,38 @@ test('me identifies the authenticated account and rejects a cross-origin page li
   assert.equal((await client.me()).mail, 'person@example.com');
   await assert.rejects(client.list('inbox', 2), /outside the signed-in mailbox/);
 });
+
+test('shared clients pin reads and continuation links to the exact encoded mailbox and collection', async () => {
+  const grant = { mode: 'read-write' as const, scopes: ['User.Read', 'Mail.Read', 'Mail.Read.Shared', 'Calendars.ReadWrite', 'Mail.ReadWrite', 'Mail.Send'],
+    sharedAddress: 'team+news@example.test', expiresAt: Date.now() + 3600000 };
+  const root = 'https://graph.microsoft.com/v1.0/users/team%2Bnews%40example.test';
+  const calls: string[] = [];
+  let next = `${root}/messages?page=2`;
+  const client = new GraphClient('synthetic', async input => {
+    const url = new URL(String(input));
+    calls.push(url.pathname);
+    return Response.json({ value: [{ id: 'a' }], '@odata.nextLink': url.searchParams.has('page') ? undefined : next });
+  }, grant);
+  assert.equal((await client.search('hello', 2)).length, 2);
+  next = `${root}/mailFolders/inbox/messages?page=2`;
+  assert.equal((await client.list('inbox', 2)).length, 2);
+  await client.read('a/b');
+  const base = new URL(root).pathname;
+  assert.deepEqual(calls, [`${base}/messages`, `${base}/messages`, `${base}/mailFolders/inbox/messages`, `${base}/mailFolders/inbox/messages`, `${base}/messages/a%2Fb`]);
+  for (const escape of ['https://graph.microsoft.com/v1.0/me/messages', `${root}.evil/messages`, `${root}/calendar`,
+    `${root}/../different%40example.test/messages`, `${root.replace('graph.microsoft.com', 'other.test')}/messages`,
+    `${root.replace('https://', 'https://user@')}/messages`, `${root}/messages#fragment`]) {
+    next = escape;
+    calls.length = 0;
+    await assert.rejects(client.search('hello', 2), /outside/);
+    assert.deepEqual(calls, [`${base}/messages`]);
+  }
+  next = 'https://graph.microsoft.com/v1.0/users/team+news@example.test/messages?page=2';
+  assert.equal((await client.search('hello', 2)).length, 2, 'Graph can return a literal @ in the same mailbox segment');
+  assert.equal(calls.at(-1), `${base}/messages`);
+  calls.length = 0;
+  await assert.rejects(client.calendars(), { code: 'SHARED_MAILBOX_READ_ONLY' });
+  await assert.rejects(client.sendDraft('a'), { code: 'SHARED_MAILBOX_READ_ONLY' });
+  await assert.rejects(client.me());
+  assert.deepEqual(calls, []);
+});

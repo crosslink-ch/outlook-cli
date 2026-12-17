@@ -68,15 +68,31 @@ export async function removePrivate(name: string, root = configRoot()): Promise<
 
 // Short lock only around compare-and-swap, never across authentication/network I/O.
 // An interrupted process may leave .config.lock: fail closed rather than guessing it is stale.
-export async function replaceConfig(expected: string | undefined, data: string | undefined, root: string): Promise<void> {
+async function withConfigLock(expected: string | undefined, root: string, update: () => Promise<void>): Promise<void> {
   await ensureRoot(root);
   const lock = join(root, '.config.lock');
   let handle;
-  try { handle = await open(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
-  catch { throw new CliError('CONFIG_BUSY', 'Another credential update holds the config lock; retry after it finishes'); }
+  for (let attempt = 0; ; attempt++) {
+    try { handle = await open(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); break; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || attempt >= 50) throw new CliError('CONFIG_BUSY', 'Another credential update holds the config lock; retry after it finishes');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
   try {
     if (await readPrivate('config.json', root) !== expected) throw new CliError('CONCURRENT_AUTH_CHANGE', 'Authentication configuration changed during verification; retry without switching modes');
-    if (data === undefined) await removePrivate('config.json', root);
-    else await writePrivate('config.json', data, root);
+    await update();
   } finally { await handle.close(); await unlink(lock); }
+}
+
+export async function replaceConfig(expected: string | undefined, data: string | undefined, root: string): Promise<void> {
+  await withConfigLock(expected, root, () => data === undefined ? removePrivate('config.json', root) : writePrivate('config.json', data, root));
+}
+
+// A silent refresh changes only the bytes at an existing pointer. The first refresh wins;
+// a parallel reader never republishes an older snapshot or resurrects a removed login.
+export async function refreshCache(expected: string | undefined, file: string, before: string, after: string, root: string): Promise<void> {
+  await withConfigLock(expected, root, async () => {
+    if (await readPrivate(file, root) === before) await writePrivate(file, after, root);
+  });
 }

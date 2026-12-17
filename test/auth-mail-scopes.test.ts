@@ -101,7 +101,7 @@ test('a consented tenant silently upgrades the token and the refreshed cache is 
   const f = fixture(() => MINIMUM);
   const manager = new auth.AuthManager(root, f.dependencies);
   await manager.login('read-write', () => {}, rwId);
-  const before = JSON.parse((await readPrivate('config.json', root))!).connections['read-write'].cacheFile;
+  const before = JSON.parse((await readPrivate('config.json', root))!).accounts[0].connections['read-write'].cacheFile;
   assert.deepEqual(JSON.parse((await readPrivate(before, root))!).scopes, MINIMUM);
   f.control.grant = requested => requested;
   f.control.refresh = true;
@@ -109,10 +109,9 @@ test('a consented tenant silently upgrades the token and the refreshed cache is 
   const session = await manager.connection();
   assert.deepEqual(f.requests, [{ kind: 'silent', scopes: FULL }]);
   assert.deepEqual(session.grant.scopes, FULL);
-  const after = JSON.parse((await readPrivate('config.json', root))!).connections['read-write'].cacheFile;
-  assert.notEqual(after, before);
+  const after = JSON.parse((await readPrivate('config.json', root))!).accounts[0].connections['read-write'].cacheFile;
+  assert.equal(after, before, 'a silent refresh should not invalidate other readers’ config pointers');
   assert.deepEqual(JSON.parse((await readPrivate(after, root))!).scopes, FULL);
-  assert.equal(await readPrivate(before, root), undefined);
   f.control.refresh = false;
   assert.deepEqual((await manager.status()).operations, [...OLD_OPERATIONS, ...DRAFTS]);
 });
@@ -125,7 +124,7 @@ test('import-cache accepts a three-scope read-write cache by falling back to the
   const manager = new auth.AuthManager(root, f.dependencies);
   assert.equal((await manager.importCache(join(source, 'cache.json'), 'read-write', rwId)).id, 'user');
   assert.deepEqual(f.requests, [{ kind: 'silent', scopes: FULL }, { kind: 'silent', scopes: MINIMUM }]);
-  const state = JSON.parse((await readPrivate('config.json', root))!);
+  const state = JSON.parse((await readPrivate('config.json', root))!).accounts[0];
   assert.equal(state.active, 'read-write');
   assert.equal(await readPrivate(state.connections['read-write'].cacheFile, root), 'import-private-cache');
 });

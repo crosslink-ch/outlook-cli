@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { CliError } from './errors.js';
 import { requireOperation, type Grant } from './capabilities.js';
+import { addressOf } from './accounts.js';
 
 const GRAPH_ORIGIN = 'https://graph.microsoft.com';
 const GRAPH_ROOT = `${GRAPH_ORIGIN}/v1.0`;
@@ -192,8 +193,25 @@ function rejected(error: unknown): boolean {
 }
 
 export class GraphClient {
+  private readonly mailboxPath: string;
   constructor(private readonly token: string, private readonly transport: typeof fetch = fetch, private readonly grant?: Grant,
-    private readonly sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms))) {}
+    private readonly sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms))) {
+    this.mailboxPath = grant?.sharedAddress === undefined ? '/v1.0/me' : `/v1.0/users/${encodeURIComponent(addressOf(grant.sharedAddress))}`;
+  }
+
+  private mailUrl(path: string): URL { return new URL(`${GRAPH_ORIGIN}${this.mailboxPath}/${path}`); }
+
+  async probeInbox(): Promise<number> {
+    requireOperation(this.grant, 'list');
+    const url = this.mailUrl('mailFolders/inbox/messages');
+    url.searchParams.set('$top', '1');
+    url.searchParams.set('$select', 'id');
+    const page = await this.get<Page<{ id: string }>>(url);
+    if (!Array.isArray(page?.value) || page.value.length > 1 || page.value.some(m => typeof m?.id !== 'string' || !m.id)) {
+      throw new CliError('INVALID_RESPONSE', 'Microsoft Graph returned an invalid inbox sample');
+    }
+    return page.value.length;
+  }
 
   async createEvent(input: EventInput, calendar?: string) {
     requireOperation(this.grant, 'calendar.create');
@@ -377,9 +395,10 @@ export class GraphClient {
   private get<T>(url: URL, preferText = false): Promise<T> { return this.request(url, { preferText }); }
 
   private async request<T>(url: URL, options: { method?: string; body?: unknown; preferText?: boolean; timezone?: string; etag?: string; ignoreBody?: boolean } = {}): Promise<T> {
-    if (url.origin !== GRAPH_ORIGIN || url.username || url.password || url.hash || (url.pathname !== '/v1.0/me' && !url.pathname.startsWith('/v1.0/me/'))) {
-      throw new Error('Refusing a Graph URL outside the signed-in mailbox');
+    if (url.origin !== GRAPH_ORIGIN || url.username || url.password || url.hash || (url.pathname !== this.mailboxPath && !url.pathname.startsWith(`${this.mailboxPath}/`))) {
+      throw new CliError('UNSAFE_GRAPH_URL', 'Refusing a Graph URL outside the signed-in mailbox or selected shared mailbox');
     }
+    if (this.grant?.sharedAddress !== undefined) requireOperation(this.grant, 'read');
     const prefer = [options.preferText ? 'outlook.body-content-type="text"' : '', options.timezone ? `outlook.timezone="${options.timezone}"` : ''].filter(Boolean).join(', ');
     let response: Response;
     try { response = await this.transport(url.toString(), {
@@ -409,8 +428,7 @@ export class GraphClient {
   }
 
   async read(id: string): Promise<MessageDetail> {
-    if (!id.trim() || id.length > 1024) throw new Error('Message ID is required (max 1024 characters)');
-    const url = new URL(`${GRAPH_ROOT}/me/messages/${encodeURIComponent(id)}`);
+    const url = this.mailUrl(`messages/${encodedId(id)}`);
     url.searchParams.set('$select', 'id,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,body,bodyPreview,isRead,hasAttachments,webLink');
     return this.get<MessageDetail>(url, true);
   }
@@ -418,7 +436,7 @@ export class GraphClient {
   async search(query: string, limit: number): Promise<MessageSummary[]> {
     if (!query.trim() || query.length > 256) throw new Error('Search query must be 1–256 characters');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Limit must be 1–100');
-    const url = new URL(`${GRAPH_ROOT}/me/messages`);
+    const url = this.mailUrl('messages');
     url.searchParams.set('$search', `"${query.trim().replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`);
     url.searchParams.set('$top', String(limit));
     url.searchParams.set('$select', SUMMARY_FIELDS);
@@ -428,7 +446,7 @@ export class GraphClient {
   async list(folder: string, limit: number): Promise<MessageSummary[]> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Limit must be 1–100');
     if (!folder || folder.includes('/') || folder === '.' || folder === '..') throw new Error('Invalid folder');
-    const url = new URL(`${GRAPH_ROOT}/me/mailFolders/${encodeURIComponent(folder)}/messages`);
+    const url = this.mailUrl(`mailFolders/${encodeURIComponent(folder)}/messages`);
     url.searchParams.set('$top', String(limit));
     url.searchParams.set('$select', SUMMARY_FIELDS);
     return this.collect(url, limit);
@@ -439,7 +457,15 @@ export class GraphClient {
     const seen = new Set<string>();
     let next: URL | undefined = url;
     while (next && results.length < limit) {
-      if (next.pathname !== url.pathname) throw new Error('Refusing a Graph URL outside the signed-in mailbox collection');
+      // A nextLink may spell the same address with a literal @ or +. Normalize only
+      // that single segment; still require the original collection and origin below.
+      if (this.grant?.sharedAddress && next.pathname !== url.pathname) {
+        const match = /^\/v1\.0\/users\/([^/]+)(\/.*)$/.exec(next.pathname);
+        if (match && decodeURIComponent(match[1]).toLowerCase() === this.grant.sharedAddress.toLowerCase()) {
+          next.pathname = this.mailboxPath + match[2];
+        }
+      }
+      if (next.pathname !== url.pathname) throw new CliError('UNSAFE_GRAPH_URL', 'Refusing a Graph URL outside the signed-in mailbox collection or selected shared mailbox collection');
       const pageKey = new URL(next);
       pageKey.searchParams.sort();
       if (seen.size >= 20 || seen.has(pageKey.href)) throw new Error('Microsoft Graph returned excessive or repeated pages');

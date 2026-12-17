@@ -46,13 +46,13 @@ test('mode login requests the configured app scopes and atomically saves isolate
   await manager.configure('read-write', rwId);
   await manager.login('read-only', () => {});
   const first = JSON.parse((await readPrivate('config.json', root))!);
-  assert.equal(first.active, 'read-only');
-  const ro = first.connections['read-only'];
+  assert.equal(first.accounts[0].active, 'read-only');
+  const ro = first.accounts[0].connections['read-only'];
   assert.deepEqual(f.requests[0].req.scopes, ['User.Read', 'Mail.Read']);
   assert.equal(ro.clientId, roId.clientId);
   f.setScopes(['User.Read', 'Mail.Read', 'Calendars.ReadWrite']);
   await manager.login('read-write', () => {});
-  const second = JSON.parse((await readPrivate('config.json', root))!);
+  const second = JSON.parse((await readPrivate('config.json', root))!).accounts[0];
   assert.equal(second.active, 'read-write');
   assert.equal(second.connections['read-write'].clientId, rwId.clientId);
   assert.notEqual(second.connections['read-write'].cacheFile, ro.cacheFile);
@@ -69,7 +69,7 @@ test('failed login validation preserves active identity and every working cache 
     const manager = new auth.AuthManager(root, f.dependencies);
     await manager.login('read-only', () => {}, roId);
     const before = (await readPrivate('config.json', root))!;
-    const cacheFile = JSON.parse(before).connections['read-only'].cacheFile;
+    const cacheFile = JSON.parse(before).accounts[0].connections['read-only'].cacheFile;
     const cacheBefore = await readPrivate(cacheFile, root);
     const result = { accessToken: 'opaque-not-a-jwt', account, scopes: ['User.Read', 'Mail.Read', 'Calendars.ReadWrite'], tenantId, uniqueId: 'user', expiresOn: new Date(Date.now() + 3600000) } as AuthenticationResult;
     if (failure === 'missing scope') result.scopes = ['User.Read', 'Mail.Read'];
@@ -123,7 +123,7 @@ test('explicit auth use silently verifies only its isolated cache; status fails 
   assert.equal(expired.signedIn, false);
   assert.deepEqual(expired.operations, []);
   assert.equal(expired.error?.code, 'AUTH_REQUIRED');
-  assert.equal(JSON.parse((await readPrivate('config.json', root))!).active, 'read-only');
+  assert.equal(JSON.parse((await readPrivate('config.json', root))!).accounts[0].active, 'read-only');
 });
 
 test('legacy one-login cache remains read-only and can migrate alongside a new mode import', async () => {
@@ -144,8 +144,9 @@ test('legacy one-login cache remains read-only and can migrate alongside a new m
   assert.equal(await readPrivate('config.json', root), migrated);
   f.setScopes(['User.Read', 'Mail.Read', 'Calendars.ReadWrite']);
   await manager.importCache(join(source, 'cache.json'), 'read-write', rwId);
-  const state = JSON.parse((await readPrivate('config.json', root))!);
-  assert.equal(state.version, 2);
+  const config = JSON.parse((await readPrivate('config.json', root))!);
+  assert.equal(config.version, 3);
+  const state = config.accounts[0];
   assert.equal(state.connections['read-only'].homeAccountId, account.homeAccountId);
   assert.equal(state.active, 'read-write');
   assert.equal(await readPrivate('cache.json', source), 'import-private-cache');
@@ -191,7 +192,7 @@ test('a stale in-flight status cannot reactivate its mode after an explicit mode
   await manager.use('read-write');
   release();
   await assert.rejects(stale, { code: 'CONCURRENT_AUTH_CHANGE' });
-  assert.equal(JSON.parse((await readPrivate('config.json', root))!).active, 'read-write');
+  assert.equal(JSON.parse((await readPrivate('config.json', root))!).accounts[0].active, 'read-write');
 });
 
 test('parallel reads reuse an unchanged cache without rewriting configuration or failing each other', async () => {
