@@ -19,7 +19,7 @@ test('real CLI entrypoint: private offline configuration, contextual help, guard
   assert.equal((await lstat(dir)).mode & 0o777, 0o700);
   assert.equal((await lstat(join(dir, 'config.json'))).mode & 0o777, 0o600);
   const before = await readFile(join(dir, 'config.json'), 'utf8');
-  assert.equal(JSON.parse(before).active, undefined, 'configuration must not itself authenticate');
+  assert.deepEqual(JSON.parse(before).accounts, [], 'configuration must not itself authenticate');
   const rejected = invoke('calendar', 'delete', '--event', 'unused', '--json');
   assert.equal(rejected.status, 1);
   assert.equal(JSON.parse(rejected.stdout).error.code, 'AUTH_REQUIRED');

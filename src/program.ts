@@ -1,6 +1,7 @@
 import { Command, CommanderError, InvalidArgumentError } from 'commander';
 import { open, stat } from 'node:fs/promises';
-import { AuthManager, parseIdentity, parseMode, type Identity } from './auth.js';
+import { AuthManager, parseIdentity, parseMode, report, type Identity } from './auth.js';
+import { addressOf } from './accounts.js';
 import { availableOperations, requireOperation, type Operation } from './capabilities.js';
 import { CliError } from './errors.js';
 import type { Draft, DraftInput, EventInput, MessageDetail, MessageSummary, Recipient } from './graph.js';
@@ -64,10 +65,15 @@ function draftText(result: { outcome: string; id: string; draft?: Draft; subject
   return [`Draft ${result.outcome}: id=${result.id}`, `To: ${compact(recipients.to.join(', '))}`, `Cc: ${compact(recipients.cc.join(', '))}`, `Bcc: ${compact(recipients.bcc.join(', '))}`,
     `Subject: ${compact((d ? d.subject : result.subject) ?? '')}`, ...(d?.bodyPreview ? [`Preview: ${compact(d.bodyPreview)}`] : [])].join('\n');
 }
-function report(session: Session | undefined, error?: CliError) {
-  if (!session) return { signedIn: false, operations: [], error: { code: error?.code ?? 'AUTH_REQUIRED', message: error?.message ?? 'Not signed in; run outlook auth login' } };
-  const { grant, identity, me } = session;
-  return { signedIn: true, mode: grant.mode, username: identity.username, clientId: identity.clientId, tenantId: identity.tenantId, homeAccountId: identity.homeAccountId, me, scopes: grant.scopes, expiresAt: grant.expiresAt, operations: availableOperations(grant) };
+function rootCommand(io: IO) {
+  return new Command().name('outlook')
+    .description('Outlook mail, draft and calendar CLI: authenticated read-only / read-write modes')
+    .version('0.4.0').option('--json', 'Output JSON; existing mail/auth commands retain their raw success format')
+    .option('--mailbox <address>', 'Select a connected account or shared mailbox (otherwise use the default account)', (value, previous) => {
+      if (previous !== undefined) throw new CliError('INVALID_INPUT', 'Supply --mailbox only once');
+      return addressOf(value);
+    })
+    .exitOverride().configureOutput({ writeOut: text => io.out(text), writeErr: () => {}, outputError: () => {} });
 }
 
 // Synchronous construction remains compatible with callers inspecting basic help.
@@ -76,10 +82,13 @@ export function createProgram(options: ProgramOptions = {}): Command {
   const manager = options.manager ?? new AuthManager();
   const io = options.io ?? defaultIO;
   const session = options.session;
-  const program = new Command().name('outlook')
-    .description('Outlook mail, draft and calendar CLI: authenticated read-only / read-write modes')
-    .version('0.3.1').option('--json', 'Output JSON; existing mail/auth commands retain their raw success format').exitOverride();
-  program.configureOutput({ writeOut: text => io.out(text), writeErr: () => {}, outputError: () => {} });
+  const program = rootCommand(io);
+  const selector = (): string | undefined => program.opts().mailbox;
+  const target = (): [] | [string] => selector() === undefined ? [] : [selector()!];
+  const checkedTarget = (address: string) => {
+    if (selector() !== undefined && selector() !== addressOf(address)) throw new CliError('INVALID_INPUT', 'Conflicting mailbox addresses');
+    return address;
+  };
   const emit = (value: unknown, human?: string) => {
     // Preserve the machine contract consumed by existing mail automation.
     const legacy = ['me', 'list', 'search', 'read'].includes(program.args[0] ?? '')
@@ -90,10 +99,10 @@ export function createProgram(options: ProgramOptions = {}): Command {
     requireOperation(session?.grant, operation);
     return session!.graph;
   };
-  const accountText = (me: { mail?: string; userPrincipalName?: string }) => `Signed in as ${me.mail || me.userPrincipalName || '(verified account)'}`;
+  const accountText = (me: { mail?: string; userPrincipalName?: string }) => `Signed in as ${me.userPrincipalName || me.mail || '(verified account)'}`;
   const statusAction = () => {
     const result = report(session, options.authError);
-    emit(result, result.signedIn ? `${result.mode}: ${result.username}\nOperations: ${result.operations.join(', ')}` : 'No verified Microsoft session. Run outlook auth login.');
+    emit(result, result.signedIn ? `${result.mode}: ${result.mailbox ?? result.username}\nOperations: ${result.operations.join(', ')}` : result.error?.message);
   };
 
   const auth = program.command('auth').description('Configure public-client apps and manage private delegated connections');
@@ -103,15 +112,15 @@ export function createProgram(options: ProgramOptions = {}): Command {
     .requiredOption('--tenant-id <id>', 'Entra directory (tenant) ID')
     .action(async opts => {
       const identity = parseIdentity(opts.clientId, opts.tenantId);
-      await manager.configure(opts.mode, identity);
+      await manager.configure(opts.mode, identity, ...target());
       emit({ mode: opts.mode, ...identity }, `Application configured for ${opts.mode}; active connection unchanged.`);
     });
-  auth.command('login').description('Device-code sign-in; activates only after token scopes and Graph identity verification')
+  auth.command('login').description('Device-code sign-in: add an account or refresh its mode after Graph verification')
     .option('--mode <mode>', 'read-only or read-write', parseMode, 'read-only')
     .option('--client-id <id>', 'First setup: application ID (requires tenant ID)')
     .option('--tenant-id <id>', 'First setup: tenant ID (requires application ID)')
     .action(async opts => {
-      const me = await manager.login(opts.mode, message => io.err(message + '\n'), optionalIdentity(opts));
+      const me = await manager.login(opts.mode, message => io.err(message + '\n'), optionalIdentity(opts), ...target());
       emit(me, accountText(me));
     });
   auth.command('import-cache').description('Validate and privately import a single-account MSAL Node/Python cache for one mode')
@@ -120,15 +129,42 @@ export function createProgram(options: ProgramOptions = {}): Command {
     .option('--client-id <id>', 'Application ID, if not configured')
     .option('--tenant-id <id>', 'Tenant ID, if not configured')
     .action(async opts => {
-      const me = await manager.importCache(opts.from, opts.mode, optionalIdentity(opts));
+      const me = await manager.importCache(opts.from, opts.mode, optionalIdentity(opts), ...target());
       emit(me, accountText(me));
     });
   auth.command('use').description('Explicitly activate a previously authorized mode after silent verification')
     .requiredOption('--mode <mode>', 'read-only or read-write', parseMode)
-    .action(async opts => { const me = await manager.use(opts.mode); emit(me, accountText(me)); });
+    .action(async opts => { const me = await manager.use(opts.mode, selector()); emit(me, accountText(me)); });
+  auth.command('default <address>').description('Make a connected account the default mailbox')
+    .action(async address => {
+      const selected = await manager.setDefault(checkedTarget(address));
+      emit({ address: selected }, `Default account: ${selected}`);
+    });
   auth.command('status').description('Verify active identity and granted capabilities with Microsoft (network required)').action(statusAction);
-  auth.command('logout').description('Remove all local connections/configuration; does not revoke tenant consent')
-    .action(async () => { await manager.logout(); emit({ signedIn: false }, 'Local sign-ins removed.'); });
+  auth.command('logout').description('Remove all local credentials, or only the selected --mailbox and its dependents')
+    .action(async () => {
+      await manager.logout(selector());
+      emit({ signedIn: false }, selector() ? `Removed ${selector()}.` : 'Local sign-ins removed.');
+    });
+
+  const mailbox = program.command('mailbox').description('List connected mailboxes and manage shared mail access');
+  mailbox.command('list').description('List connected addresses, default, routing and last verified operations')
+    .action(async () => {
+      const entries = await manager.mailboxes(selector());
+      emit(entries, entries.map(m => `${m.default ? '*' : ' '} ${m.address} (${m.kind}${m.via ? ` via ${m.via}` : ''}): ${m.operations.join(', ')}`).join('\n') || 'No connected mailboxes.');
+    });
+  mailbox.command('add <address>').description('Verify and allow shared mail reads; may request Mail.Read.Shared consent')
+    .option('--via <account-address>', 'Signed-in account to use (default: the default account)')
+    .action(async (address, opts) => {
+      const via = opts.via === undefined ? selector() : checkedTarget(opts.via);
+      const result = await manager.addMailbox(address, via, message => io.err(message + '\n'));
+      emit(result, `${result.address} via ${result.via}; sample count: ${result.sampleCount}`);
+    });
+  mailbox.command('remove <address>').description('Remove only a shared mailbox from the local allowlist')
+    .action(async address => {
+      await manager.removeMailbox(checkedTarget(address));
+      emit({ address: addressOf(address) }, `Removed ${address}.`);
+    });
   program.command('capabilities').description('Verify the active mode, identity and exact available operations').action(statusAction);
 
   program.command('me').description('Identify the authenticated Microsoft Graph account').action(() => {
@@ -235,16 +271,21 @@ export async function run(args: string[], options: { manager?: AuthManager; io?:
   const io = options.io ?? defaultIO;
   let session: Session | undefined;
   let authError: CliError | undefined;
-  // Auth setup/recovery must not depend on an old active connection succeeding.
-  const words = args.filter(arg => arg !== '--json');
-  const setup = words[0] === 'auth' && words[1] !== 'status';
-  if (!setup && !words.includes('--version') && !words.includes('-V')) {
-    try { session = await manager.connection(); }
-    catch (error) { authError = error instanceof CliError ? error : new CliError('AUTH_REQUIRED', 'No verified Microsoft session; run outlook auth login'); }
-  }
   try {
+    // Parse globals with the same Commander rules as dispatch, including --mailbox= and --.
+    const optionsOnly = rootCommand(io);
+    const { operands: words } = optionsOnly.parseOptions(args);
+    const status = words[0] === 'capabilities' || (words[0] === 'auth' && words[1] === 'status');
+    // Setup, recovery and local inventory must not depend on another account working.
+    if (status || (words[0] !== 'auth' && words[0] !== 'mailbox')) {
+      try { session = await manager.connection(optionsOnly.opts().mailbox); }
+      catch (error) {
+        authError = error instanceof CliError ? error : new CliError('AUTH_REQUIRED', 'No verified Microsoft session; run outlook auth login');
+        if (!status && optionsOnly.opts().mailbox !== undefined) throw authError;
+      }
+    }
     await createProgram({ manager, session, authError, io }).parseAsync(args, { from: 'user' });
-    return (words[0] === 'capabilities' || (words[0] === 'auth' && words[1] === 'status')) && !session ? 1 : 0;
+    return status && !session ? 1 : 0;
   } catch (error) {
     if (error instanceof CommanderError && error.exitCode === 0) return 0;
     const safe = error instanceof CliError ? error : error instanceof CommanderError

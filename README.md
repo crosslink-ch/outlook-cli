@@ -48,7 +48,7 @@ Changing app configuration only changes the next login/import target; it does no
 
 ### Existing cache / previous CLI version
 
-The old `config.json` plus `cache.json` single-login layout is recognized as **read-only**. No reauthentication is required if its grant remains valid. Migration is automatic and preserves access; do not delete the old files to upgrade.
+The original `config.json` plus `cache.json` single login remains **read-only**. Version 2 mode connections also load without a new sign-in. The CLI groups them by tenant and Microsoft account, preserving the previously active account and mode. It resolves missing mailbox addresses from Graph `/me` with silent authentication. Migration is in memory: reads do not rewrite `config.json`. The next successful configuration, login or mailbox change saves version 3, an ordered `accounts` list (default first), each with its own `apps`, `connections`, `active` mode and `shared` addresses. Do not delete the old files to upgrade.
 
 A single-account, owner-only **MSAL Node or MSAL Python JSON cache** may instead be imported:
 
@@ -68,11 +68,31 @@ outlook capabilities --json           # Active identity/mode and exact allowed o
 outlook auth logout                   # Remove all local modes, caches and app configuration
 ```
 
-There is one remembered account/application connection per mode. Successful reauthentication can replace that mode's account without affecting the other mode. Operations never switch modes automatically, even on a 401/403. No operation accepts `--mode`.
+## Accounts and shared mailboxes
+
+The first verified login is the default. Run `auth login` again and sign in as another user to add an account, or as the same user to refresh only that account and mode. Without explicit IDs, login/import use the selected or default account’s configured app for that mode. Supply both IDs for a different tenant. `--mailbox` on login/import requires an **existing** account and rejects any other identity. Configuration and `auth use` apply to the selected account; operations never switch modes automatically or accept `--mode`.
+
+```sh
+outlook mailbox list --json
+outlook auth default alex@example.com
+outlook --mailbox alex@example.com auth use --mode read-only
+outlook mailbox add invoices@example.com --via alex@example.com
+outlook capabilities --mailbox invoices@example.com --json
+outlook --mailbox invoices@example.com list --folder inbox --limit 10 --json
+outlook search 'receipt' --mailbox invoices@example.com --json
+outlook read '<message-id>' --mailbox invoices@example.com --json
+outlook mailbox remove invoices@example.com
+outlook auth logout --mailbox alex@example.com
+```
+
+- `--mailbox <address>` is case-insensitive and works before or after the verb. Use the address from `mailbox list` (Graph `userPrincipalName`, falling back to `mail`). An unknown address fails with the connected addresses, never a request to that mailbox. Omitting the flag uses the default **account**. `graphForSavedLogin()` keeps this default; the optional third argument selects a mailbox after `root, deps`.
+- `mailbox list --json` returns `data[]` with `address`, `kind`, `default`, `operations` and, for shared entries, `via`. This inventory reflects saved mode grants, not current permission checks. `auth status` and `capabilities` verify the selected `mailbox` and include a `mailboxes` summary. For shared mail, `me` and `username` in status identify the via account; the effective mode is `read-only` and only `list`, `search` and `read` are available.
+- `mailbox add` uses the via account’s active app (default account if `--via` is omitted). That user must already have Exchange access. **Only shared mail** needs delegated `Mail.Read.Shared`. The CLI tries silently first. If Microsoft requires interaction, follow the one device-code prompt on stderr as that same user, granting the existing permissions plus `Mail.Read.Shared`. The CLI verifies `/me` and probes the inbox for at most one ID before saving anything. It prints only address, via and sample count. After switching apps, repeat `mailbox add` with the same via if consent is needed. Ordinary reads never prompt.
+- Microsoft’s scope can read **all** mail shared with that user; the CLI restricts access to its explicit local list. There is no shared calendar, draft, send or shared-write scope. `mailbox remove` or `auth logout --mailbox` on a shared address removes only that entry. Targeting an account with `auth logout --mailbox` removes its connections and dependent entries; the next account becomes default if necessary. **`auth logout` without a selector clears everything locally.**
 
 ## Agent discovery
 
-Start with `outlook capabilities --json`. Inspect `data.operations` and `data.mode`, then use contextual `--help`. Read-only grants do **not** normally include calendar access: do not assume calendar reads exist just because they are GET requests. If a read-only token actually has an additional `Calendars.Read` or `Calendars.ReadWrite` grant, calendar **reads** can appear, but its write ceiling remains read-only.
+`mailbox list` shows connected accounts and explicitly added shared mailboxes. Start with `outlook capabilities --json` for the default account or add `--mailbox <address>`. Inspect `data.operations` and `data.mode`, then use contextual `--help`. Read-only grants do **not** normally include calendar access: do not assume calendar reads exist just because they are GET requests. If a read-only token actually has an additional `Calendars.Read` or `Calendars.ReadWrite` grant, calendar **reads** can appear, but its write ceiling remains read-only.
 
 ```sh
 outlook --help
@@ -139,7 +159,7 @@ outlook calendar delete --event '<event-id>' --json
 
 ## JSON and failures
 
-All commands accept global `--json` before or after the verb. Existing `me`, `list`, `search`, `read`, and `auth status/login/import-cache/logout` commands preserve their original raw success payloads for existing scripts. New commands (`capabilities`, calendar and draft operations, `auth configure/use`) wrap successes in `{ "ok": true, "data": ... }`. Errors use the envelope below across all commands.
+All commands accept global `--json` before or after the verb. Existing `me`, `list`, `search`, `read`, and `auth status/login/import-cache/logout` commands preserve their original raw success payloads for existing scripts. New commands (`mailbox list/add/remove`, `capabilities`, calendar and draft operations, `auth configure/use/default`) wrap successes in `{ "ok": true, "data": ... }`. Errors use the envelope below across all commands.
 
 ```json
 {"ok":true,"data":{"id":"event-id","outcome":"created","transactionId":"uuid","event":{}}}
@@ -163,11 +183,11 @@ No raw MSAL errors, tokens, Graph response error bodies, or HTTP headers are pri
 
 ## Credential safety
 
-Configuration and caches live in `${XDG_CONFIG_HOME:-~/.config}/outlook-cli/`, directory mode `0700`, regular files `0600`. Each mode's app/account has an independently referenced cache generation. Authentication and refresh are staged in memory. A new cache is published through an atomic config pointer only after verification; failed attempts do not poison working credentials. Optimistic compare-and-swap plus a short private lock prevents stale operations from undoing a newer explicit mode switch.
+Configuration and caches live in `${XDG_CONFIG_HOME:-~/.config}/outlook-cli/`, directory mode `0700`, regular files `0600`. Each account and mode has an independent cache. Login, mode activation and consent changes are staged in memory; new cache generations are published through an atomic config pointer only after verification. Failed attempts do not replace working credentials.
 
-Ordinary reads do not rewrite an unchanged token cache or configuration, so parallel read commands do not contend on authentication writes. A real refresh or explicit configuration/mode change is protected by compare-and-swap; competing changes fail closed with `CONFIG_BUSY` or `CONCURRENT_AUTH_CHANGE`. Retry the read/verification explicitly. A process killed while holding the short `.config.lock` may leave that file behind. Remove **only that lock** after verifying no Outlook CLI process is running, then retry; never clear credential files as a first remedy. A crash before config activation may leave an unreferenced owner-only cache generation; it is not an active connection.
+Ordinary reads never rewrite configuration. A silent refresh atomically replaces the existing cache file only if the config and original bytes still match; concurrent readers can use their verified results without overwriting each other. A short private lock protects updates. Competing explicit changes fail closed with `CONFIG_BUSY` or `CONCURRENT_AUTH_CHANGE`. A process killed while holding `.config.lock` may leave that file behind. Remove **only that lock** after verifying no Outlook CLI process is running. A crash before activation may leave an unreferenced owner-only cache generation.
 
-Caches are **not encrypted at rest**. Other processes running as the same OS user can access them. Do not commit or paste caches, copy them to agents/hosts, or run this CLI under shared credentials. Logout only removes local access; it does not revoke tenant consent or remote sessions. Graph requests are restricted to `https://graph.microsoft.com/v1.0/me`, redirects are refused, and pagination must remain on its original collection.
+Caches are **not encrypted at rest**. Other processes running as the same OS user can access them. Do not commit or paste caches, copy them to agents/hosts, or run this CLI under shared credentials. Logout only removes local access; it does not revoke tenant consent or remote sessions. The CLI verifies the signed-in account at `https://graph.microsoft.com/v1.0/me`. Requests are pinned to `/me` for accounts or exactly `/users/{encoded-address}` for the shared mailbox being probed or selected. Redirects are refused and pagination must stay on the original collection.
 
 ## Development and verification
 

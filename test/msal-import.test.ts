@@ -37,7 +37,7 @@ test('real MSAL accepts a Python-format opaque Graph cache only for its exact cl
       },
       system: { networkClient: { sendGetRequestAsync: async () => { network++; throw new Error('External I/O forbidden'); }, sendPostRequestAsync: async () => { network++; throw new Error('External I/O forbidden'); } }, loggerOptions: { loggerCallback: () => {}, piiLoggingEnabled: false } },
     }),
-    transport: async (_url, init) => { graphCalls++; assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer opaque-graph-token-not-jwt'); return Response.json({ id: 'user' }); },
+    transport: async (_url, init) => { graphCalls++; assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer opaque-graph-token-not-jwt'); return Response.json({ id: 'user', mail: 'test@example.test' }); },
   });
   const result = await manager.importCache(join(source, 'cache.json'), 'read-write', { clientId, tenantId });
   assert.equal(result.id, 'user');
